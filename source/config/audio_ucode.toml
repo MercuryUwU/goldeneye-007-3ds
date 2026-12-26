@@ -1,0 +1,9 @@
+# GoldenEye's audio microcode: text at 0x80022280 in the unpacked data (the flat
+# image appends that data to the ROM at 0xC00000), run at IMEM 0x1080.
+text_offset = 0xC014F0
+text_size = 0xDC0
+text_address = 0x04001080
+rom_file_path = "../build/flat.z64"
+output_file_path = "../build/rsp/ge_audio.cpp"
+output_function_name = "ge_audio_ucode"
+extra_indirect_branch_targets = [ 0x1118, 0x1470, 0x11DC, 0x1B38, 0x1214, 0x187C, 0x1254, 0x12D0, 0x12EC, 0x1328, 0x140C, 0x1294, 0x1DC8, 0x138C, 0x170C, 0x144C ]

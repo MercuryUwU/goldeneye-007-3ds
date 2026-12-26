@@ -1,0 +1,33 @@
+GoldenEye 007 for 3DS v1.0 build (Linux). No ROM and no code made from it is here.
+ROM: GoldenEye 007 (USA), .z64, 12 MB, sha1 abe01e4aeb033b6c0836819f549c791b26cfde83.
+There is no decompilation behind this port: the function list comes from the ROM (spimdisasm + n64sym, tools/gen_syms.py).
+
+Folders: put this source folder's content in one folder, with lib/ for the libraries and rom.z64 beside it.
+
+Libraries
+1. lib/N64ModernRuntime = N64Recomp/N64ModernRuntime cdf5abb --recursive ; git am patches/N64ModernRuntime/*.patch ;
+   git apply patches/N64ModernRuntime-goldeneye.diff ; in its N64Recomp folder (81213c1): git apply patches/N64Recomp.diff
+2. lib/rt64-3ds = oneup03/rt64-3ds 7cfc856 --recursive ; git am patches/rt64-3ds/*.patch ; git apply patches/rt64-3ds-goldeneye.diff
+3. Build N64Recomp and RSPRecomp in lib/N64ModernRuntime/N64Recomp/build.
+
+Game code (made from your ROM)
+4. python3 unpack.py                                    -> build/flat.z64 (the ROM with its unpacked data behind it)
+5. bash conv.sh                                         -> build/RecompiledFuncs
+   mkdir -p build/rsp ; in config/: RSPRecomp audio_ucode.toml   -> build/rsp/ge_audio.cpp
+
+3DS app (devkitARM, libctru, citro3d, bannertool, makerom)
+6. bash build-3ds.sh                                    -> build-3ds/GoldenEye3DS.3dsx
+   bash build-3ds.sh --target GoldenEye3DS_cia          -> build-3ds/GoldenEye3DS.cia
+
+Fixes made for this game
+- tools/gen_syms.py: the cosine function runs on into the sine; cut short, every 3D scene bends.
+- platform/common/controls.cpp: walking, looking, touch aiming and the always visible sight, written into the game's own list of wishes.
+- rt64-3ds: the game's microcode (F3DGolden), palette look-up of 16-bit tiles, detail textures, menu and picture edges,
+  the early aspMain sound microcode's volume ramps on the CPU, the touch panel with a slide hint.
+- N64ModernRuntime: controllers kept in quick saves; a clearer answer when a quick load comes too early.
+
+Other files
+- platform/host: a PC build without a picture, for testing the game code.
+- -DGE_TEST=ON makes a test build that starts in a mission: /3ds/GoldenEye007/ge_test.txt with "stage 33" (the Dam).
+Tests were run in Azahar.
+Licences: GPL-3.0 as a whole; the sound code in the rt64-3ds audio microcode patch 0005 is GPL-2.0-or-later (mupen64plus-rsp-hle).

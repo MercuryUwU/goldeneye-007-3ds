@@ -1,0 +1,73 @@
+diff --git a/librecomp/src/recomp.cpp b/librecomp/src/recomp.cpp
+index 9204f0c..2a8d84f 100644
+--- a/librecomp/src/recomp.cpp
++++ b/librecomp/src/recomp.cpp
+@@ -1129,6 +1129,7 @@ void recomp::start(const recomp::Configuration& cfg) {
+     ultramodern::savestate::set_rdram(rdram);
+     ultramodern_mem_size_value = mem_size;
+     ultramodern::savestate::register_chunk(0x4F564C59u /* OVLY */, recomp_overlays_state_save, recomp_overlays_state_load);
++    ultramodern::savestate::register_chunk(0x434F4E54u /* CONT */, ultramodern::input::state_save, ultramodern::input::state_load);
+     recomp::mods::register_config_exports();
+     recomp::mods::register_hook_exports();
+ 
+diff --git a/ultramodern/include/ultramodern/input.hpp b/ultramodern/include/ultramodern/input.hpp
+index 1dab1b8..ad2ebf5 100644
+--- a/ultramodern/include/ultramodern/input.hpp
++++ b/ultramodern/include/ultramodern/input.hpp
+@@ -1,7 +1,9 @@
+ #ifndef __ULTRAMODERN_INPUT_HPP__
+ #define __ULTRAMODERN_INPUT_HPP__
+ 
++#include <cstddef>
+ #include <cstdint>
++#include <vector>
+ 
+ namespace ultramodern {
+     namespace input {
+@@ -57,6 +59,10 @@ namespace ultramodern {
+         };
+ 
+         void set_callbacks(const callbacks_t& callbacks);
++
++        // Save states (savestate.hpp's chunks): the controllers the game set up.
++        void state_save(std::vector<uint8_t>& out);
++        bool state_load(const uint8_t* data, size_t size);
+     }
+ }
+ 
+diff --git a/ultramodern/src/input.cpp b/ultramodern/src/input.cpp
+index 0a3dba4..1ed2d48 100644
+--- a/ultramodern/src/input.cpp
++++ b/ultramodern/src/input.cpp
+@@ -44,6 +44,14 @@ void ultramodern::measure_input_latency() {
+ 
+ static int max_controllers = 0;
+ 
++// For save states: a state loaded before the game has called osContInit (soon
++// after the start) is of a game that has, and will not call it again.
++void ultramodern::input::state_save(std::vector<uint8_t>& out) { out.push_back((uint8_t)max_controllers); }
++bool ultramodern::input::state_load(const uint8_t* data, size_t size) {
++    max_controllers = size == 1 && data[0] <= MAXCONTROLLERS ? data[0] : MAXCONTROLLERS;
++    return true;
++}
++
+ /* Plain controller */
+ 
+ static u16 get_controller_type(ultramodern::input::Device device_type) {
+diff --git a/ultramodern/src/savestate.cpp b/ultramodern/src/savestate.cpp
+index 1b05514..fba1227 100644
+--- a/ultramodern/src/savestate.cpp
++++ b/ultramodern/src/savestate.cpp
+@@ -448,10 +448,10 @@ Result do_load(UltraThreadContext* self) {
+ 
+     int live = 0;
+     for (int i = 0; i < kPoolSlots; i++) if (g_slots[i].ctx_busy) live++;
+-    if (live != (int)threads.size()) return fail(Result::Incompatible, "other game threads alive");
++    if (live != (int)threads.size()) return fail(Result::Timeout, "other game threads alive");
+     for (const ThreadRec& r : threads) {
+         if (r.slot >= (uint32_t)kPoolSlots || !g_slots[r.slot].ctx_busy || (uint32_t)g_slots[r.slot].owner != r.owner) {
+-            return fail(Result::Incompatible, "other game threads alive");
++            return fail(Result::Timeout, "other game threads alive");
+         }
+         if ((r.slot == h.idle_slot) != (r.kind == 2) || r.kind > 3) return fail(Result::Incompatible, "bad thread kinds");
+         uint32_t lo, hi;

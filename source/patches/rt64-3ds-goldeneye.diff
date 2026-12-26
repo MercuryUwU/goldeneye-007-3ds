@@ -1,0 +1,658 @@
+diff --git a/src/platform/aspmain_hle.cpp b/src/platform/aspmain_hle.cpp
+index 2483e48..90363da 100644
+--- a/src/platform/aspmain_hle.cpp
++++ b/src/platform/aspmain_hle.cpp
+@@ -57,6 +57,7 @@ uint32_t kLut = 0xC0;
+ // 8 samples, from volume + rate * (k + 1) / 8 across the first block);
+ // Goemon's multiplies by the rate.
+ bool g_bc_ramp = false;
++bool g_ge_build = false;            // GoldenEye 007's: Blast Corps' ramps, Goemon's layout
+ constexpr uint32_t kSeg = 0x320;            // segment table, a word per segment
+ constexpr uint32_t kIn = 0x360, kOut = 0x362, kCount = 0x364;      // SETBUFF
+ constexpr uint32_t kVolL = 0x366, kVolR = 0x368;                    // SETVOL A_VOL
+@@ -164,6 +165,7 @@ int g_diff_verbose = 0;
+ // own: the first task's DMEM is checked against it, and once it matches it is
+ // kept as the reference the later commands are compared with.
+ constexpr uint64_t kConstantsHash = 0x8E2E3DA6FDF4F556ull;    // FNV-1a 64 over the 0xC0 bytes in DMEM byte order
++constexpr uint64_t kConstantsHashGoldenEye = 0x181285CA3CE655BBull;    // GoldenEye 007's build, same bytes
+ constexpr uint64_t kConstantsHashBlastCorps = 0x28092FA5F6A429BCull;   // Blast Corps' build, same bytes
+ struct ConstantsRef {
+     alignas(4) uint8_t b[0xC0];
+@@ -200,7 +202,7 @@ void check_constants(uint32_t op) {
+         const dm_u32* a = (const dm_u32*)g_dm;
+         const dm_u32* b = (const dm_u32*)ref.b;
+         for (int i = 0; i < 0xC0 / 4; i++) diff |= a[i] ^ b[i];
+-    } else if (constants_hash(g_dm) == (g_bc_ramp ? kConstantsHashBlastCorps : kConstantsHash)) {
++    } else if (constants_hash(g_dm) == (g_ge_build ? kConstantsHashGoldenEye : g_bc_ramp ? kConstantsHashBlastCorps : kConstantsHash)) {
+         memcpy(ref.b, g_dm, 0xC0);
+         ref.verified = true;
+     } else {
+@@ -1132,3 +1134,9 @@ void recomp3ds::aspmain_hle_set_blast_corps(bool on) {
+     kRamp = on ? 0xC0 : 0xB0;
+     kLut = on ? 0xD0 : 0xC0;
+ }
++
++void recomp3ds::aspmain_hle_set_goldeneye(bool on) {
++    g_bc_ramp = g_ge_build = on;
++    kRamp = 0xB0;
++    kLut = 0xC0;
++}
+diff --git a/src/platform/aspmain_hle.h b/src/platform/aspmain_hle.h
+index 35d90a7..cf646dd 100644
+--- a/src/platform/aspmain_hle.h
++++ b/src/platform/aspmain_hle.h
+@@ -45,6 +45,8 @@ void aspmain_hle_reset_dmem();
+ // Blast Corps' build of aspMain (SDK 2.0D): its tables sit 0x10 higher and
+ // its envelope ramps add the rate instead of multiplying by it.
+ void aspmain_hle_set_blast_corps(bool on);
++// GoldenEye 007's build: envelope ramps as Blast Corps', tables as Goemon's.
++void aspmain_hle_set_goldeneye(bool on);
+ 
+ }   // namespace recomp3ds
+ 
+diff --git a/src/platform/input_hid.cpp b/src/platform/input_hid.cpp
+index c1ee430..cb020f7 100644
+--- a/src/platform/input_hid.cpp
++++ b/src/platform/input_hid.cpp
+@@ -375,6 +375,15 @@ void recomp3ds::input_poll() {
+     }
+ }
+ 
++namespace {
++std::atomic<uint16_t> g_press{ 0 };
++std::atomic<uint32_t> g_press_until{ 0 };     // wall_ms, its low 32 bits
++}
++void recomp3ds::input_press(uint16_t n64_buttons, uint32_t ms) {
++    g_press_until.store(uint32_t(recomp3ds::wall_ms()) + ms);
++    g_press.store(n64_buttons);
++}
++
+ bool recomp3ds::input_get(int controller_num, uint16_t* buttons, float* x, float* y) {
+     if (controller_num != 0) {
+         return false;
+@@ -407,6 +416,10 @@ bool recomp3ds::input_get(int controller_num, uint16_t* buttons, float* x, float
+         }
+     }
+     b |= touch_pad_held();
++    if (const uint16_t press = g_press.load(); press != 0) {
++        if (int32_t(g_press_until.load() - uint32_t(recomp3ds::wall_ms())) > 0) b |= press;
++        else g_press.store(0);
++    }
+     *buttons = b;
+     stick_value(g_cpad, g_stick_dz, x, y);
+     if (dpad_stick && (g_held & ~settings_menu_keys() & dpad) != 0) {
+diff --git a/src/platform/recomp3ds.h b/src/platform/recomp3ds.h
+index 1271c7c..c1386ca 100644
+--- a/src/platform/recomp3ds.h
++++ b/src/platform/recomp3ds.h
+@@ -270,12 +270,31 @@ struct GameDesc {
+     // Optional: the touch panel's first page holds only the save states, their
+     // slots and the two screens' lights. SELECT still opens every option.
+     bool panel_simple = false;
++    // The first page as an aiming pad: Save, Load, the slot, the picture's
++    // size and the options in one strip at the top, and sliding a finger
++    // below it aims. The game takes the slides with touch_aim_take.
++    // panel_hint, if any, is written faintly on the pad.
++    bool panel_aim = false;
++    // The game draws nothing beside its 4:3 picture, so Wide has nothing to
++    // show: only 4:3 and Full (Stretch) are offered.
++    bool no_wide_size = false;
+     // Optional: a line of the game's own state for the panel, in panel_hint's
+     // place (Harvest Moon 64: the date, the time, gold and stamina). Called on
+     // the menu's thread; it only reads. Leaving buf empty shows panel_hint.
+     void (*panel_info)(const uint8_t* rdram, char* buf, size_t size) = nullptr;
+ };
+ 
++// What the finger slid on the aiming pad (GameDesc::panel_aim) since the last
++// call, in touch-screen pixels scaled by the player's "Touch aim speed"
++// (y grows downwards, "Look up/down" applied), and whether it tapped there.
++// Called from the game's thread.
++struct TouchAim { float dx, dy; bool tap; };
++TouchAim touch_aim_take();
++bool look_flipped();                      // the "Look up/down" row, for a game's own second stick
++// Holds N64 buttons on controller 1 for this long, as if pressed on the
++// console (a tap on the aiming pad as a menu's A). Any thread.
++void input_press(uint16_t n64_buttons, uint32_t ms);
++
+ // Brings up the console, registers the game and runs the runtime. Returns the
+ // process exit code once the game has quit.
+ int run(const GameDesc& desc);
+diff --git a/src/platform/settings_menu.cpp b/src/platform/settings_menu.cpp
+index 375a3ae..9269747 100644
+--- a/src/platform/settings_menu.cpp
++++ b/src/platform/settings_menu.cpp
+@@ -35,6 +35,8 @@
+ // mod_config/ are never written on the 3DS (its writer thread is created
+ // before main and never runs). The game hears of a switch
+ // (GameDesc::on_mod_switched).
++#include <atomic>
++#include <cstdlib>
+ #include <3ds.h>
+ #include <cstdio>
+ #include <cerrno>
+@@ -362,7 +364,7 @@ void blank_rows(int from, int to) {
+ // Off leaves the touch buttons, the alerts and the menu itself.
+ int g_perf_monitor = 1;
+ const char* const kSpeedNames[] = { "Normal", "2x" };
+-const char* const kSizeNames[] = { "Wide", "4:3", "Stretch" };      // rt64_3ds::Settings::screen_size
++const char* kSizeNames[] = { "Wide", "4:3", "Stretch" };      // rt64_3ds::Settings::screen_size
+ const char* const kPerfMonitorNames[] = { "Off", "On" };
+ const char* g_game_name = "";
+ void apply_perf_monitor(int v) {
+@@ -950,6 +952,41 @@ Page g_panel_drawn;                     // what is on the screen, for the touche
+ int g_panel_pressed = -1;               // the widget under the finger
+ const char* g_panel_hint = "";
+ bool g_panel_simple = false;    // GameDesc::panel_simple
++bool g_panel_aim = false;       // GameDesc::panel_aim
++int g_size_first = 0;           // the first screen_size offered: 1 with GameDesc::no_wide_size
++int g_aim_speed = 100, g_aim_flip = 0;  // the menu's rows
++// The aiming pad: slides added up here until the game's thread takes them.
++constexpr int kAimTop = 42;
++std::atomic<int> g_aim_dx{ 0 }, g_aim_dy{ 0 };
++std::atomic<bool> g_aim_tap{ false };
++
++// The newest reading waits one turn: as the finger lifts, the last one is
++// often far off, and it is dropped then.
++void aim_slide(bool down, int x, int y) {
++    static int last_x = 0, last_y = 0, wait_x = 0, wait_y = 0, moved = 0;
++    static bool was_down = false, waiting = false, sliding = false;
++    static u64 since = 0;
++    if (down && !was_down) {
++        sliding = g_panel_aim && !g_open && g_panel_page == PanelHome && y >= kAimTop;
++        last_x = x; last_y = y; moved = 0; waiting = false;
++        since = svcGetSystemTick();
++    }
++    else if (down && sliding) {
++        if (waiting) {
++            const int dx = wait_x - last_x, dy = wait_y - last_y;
++            last_x = wait_x; last_y = wait_y;
++            moved += abs(dx) + abs(dy);
++            g_aim_dx.fetch_add(dx, std::memory_order_relaxed);
++            g_aim_dy.fetch_add(dy, std::memory_order_relaxed);
++        }
++        wait_x = x; wait_y = y; waiting = true;
++    }
++    else if (!down && was_down && sliding) {
++        if (moved < 8 && svcGetSystemTick() - since < SYSCLOCK_ARM11 / 4) g_aim_tap.store(true, std::memory_order_relaxed);
++        sliding = false;
++    }
++    was_down = down;
++}
+ int g_panel_fps = -1;
+ char g_toast[44] = "";
+ u64 g_toast_until = 0;
+@@ -1007,6 +1044,19 @@ void make_home(Page& p) {
+         g_slots_read = true;
+         for (int i = 1; i <= 3; i++) g_slot_used[i] = ultramodern::savestate::slot_used(i);
+     }
++    if (g_panel_aim) {
++        constexpr int kStep = 63, kWide = 60;
++        p.add(4, 4, kWide, 34, kGreen, "Save", ActSave).small_font = true;
++        p.add(4 + kStep, 4, kWide, 34, kCyan, "Load", ActLoad).small_font = true;
++        snprintf(s, sizeof(s), "Slot %d", g_state_slot);
++        p.add(4 + kStep * 2, 4, kWide, 34, g_slot_used[g_state_slot] ? kAmber : kDim, s, ActSlot, g_state_slot % 3 + 1).small_font = true;
++        p.add(4 + kStep * 3, 4, kWide, 34, kBlue, kSizeNames[rt64_3ds::settings().screen_size], ActSize).small_font = true;
++        p.add(4 + kStep * 4, 4, kWide, 34, kGrey, "Options", ActOptions).small_font = true;
++        // What a save or a load says; else, faintly, what the pad is for.
++        if (g_toast[0] != '\0' && svcGetSystemTick() < g_toast_until) panel_status(p, 8, 48, 304, "");
++        else if (g_panel_hint != nullptr) p.text(8, 214, 304, 20, 0x6E6654, g_panel_hint, Align::Centre);
++        return;
++    }
+     panel_header(p);
+     char info[64] = "";
+     recomp3ds::panel_info(info, sizeof(info));
+@@ -1148,7 +1198,7 @@ void panel_act(int action, int arg) {
+                 break;
+             }
+             break;
+-        case ActSize: set_row("screen_size", (rt64_3ds::settings().screen_size + 1) % 3); break;
++        case ActSize: set_row("screen_size", rt64_3ds::settings().screen_size >= 2 ? g_size_first : rt64_3ds::settings().screen_size + 1); break;
+         case ActQuit: g_panel_page = PanelQuit; break;
+         case ActHome: g_panel_page = PanelHome; break;
+         case ActQuitNow: recomp3ds::request_exit(); break;
+@@ -1197,6 +1247,7 @@ int panel_touch(bool contact, int x, int y) {
+ }
+ 
+ void panel_update(bool contact, int x, int y) {
++    aim_slide(contact, x, y);
+     static bool begun = false;
+     if (!begun) { begun = true; recomp3ds::screen_panel_begin(); }
+     if (!recomp3ds::screen_panel_active()) return;     // a last message has the screen
+@@ -1406,6 +1457,12 @@ void recomp3ds::settings_menu_init(const char* base_path, const GameDesc& desc)
+     if (g_panel) {
+         recomp3ds::panel::set_background(desc.panel_color);
+         g_panel_simple = desc.panel_simple;
++        g_panel_aim = desc.panel_aim;
++        if (g_panel_aim) {
++            static const char* const kFlipNames[] = { "Normal", "Flipped" };
++            add_row({ "touch_aim_speed", "Touch aim speed", 30, 300, &g_aim_speed, nullptr, false, nullptr, nullptr, PageControls, 10, nullptr });
++            add_row({ "touch_aim_flip", "Look up/down", 0, 1, &g_aim_flip, kFlipNames, false, nullptr, nullptr, PageControls, 1, nullptr });
++        }
+         g_panel_hint = desc.panel_hint != nullptr ? desc.panel_hint : "SELECT: settings   HOME: quit";
+     }
+     const int state_page = g_panel ? recomp3ds::PageCount : PageGame;
+@@ -1427,7 +1484,8 @@ void recomp3ds::settings_menu_init(const char* base_path, const GameDesc& desc)
+     if (g_hud_supported) g_perf_monitor = 0;
+     // The panel starts with the frame rate, whatever an older build saved.
+     add_row({ g_panel ? "show_fps" : "perf_monitor", "Performance monitor", 0, 1, &g_perf_monitor, kPerfMonitorNames, false, nullptr, apply_perf_monitor, PageGame, 1, nullptr });
+-    add_row({ "screen_size", "Screen size", 0, 2, &st.screen_size, kSizeNames, false, nullptr, nullptr, PageGame, 1, nullptr });
++    if (desc.no_wide_size) { g_size_first = 1; st.screen_size = 1; kSizeNames[2] = "Full"; }
++    add_row({ "screen_size", "Screen size", g_size_first, 2, &st.screen_size, kSizeNames + g_size_first, false, nullptr, nullptr, PageGame, 1, nullptr });
+     add_row({ "frame_cap", "Frame rate", 0, desc.render.frame_interpolation ? 2 : 1, &st.frame_cap, kFrameCapNames, false, nullptr, nullptr, PageGame, 1, nullptr });
+     if (g_hud_supported) {
+         g_hud_bottom = st.hud_on_bottom ? 1 : 0;
+@@ -1516,6 +1574,13 @@ bool recomp3ds::settings_debug_rows() { return g_debug_rows != 0; }
+ bool recomp3ds::settings_perf_monitor() { return g_perf_monitor != 0; }
+ bool recomp3ds::hud_on_bottom() { return g_hud_supported && g_hud_bottom != 0; }
+ bool recomp3ds::game_speed_2x() { return __atomic_load_n(&g_speed, __ATOMIC_RELAXED) != 0; }
++bool recomp3ds::look_flipped() { return g_aim_flip != 0; }
++recomp3ds::TouchAim recomp3ds::touch_aim_take() {
++    const float k = (float)g_aim_speed / 100.0f;
++    const int dx = g_aim_dx.exchange(0, std::memory_order_relaxed), dy = g_aim_dy.exchange(0, std::memory_order_relaxed);
++    return TouchAim{ (float)dx * k, (float)(g_aim_flip != 0 ? -dy : dy) * k, g_aim_tap.exchange(false, std::memory_order_relaxed) };
++}
++
+ bool recomp3ds::settings_menu_open() { return g_open; }
+ int recomp3ds::settings_debug_capture() { return g_debug_capture; }
+ const recomp3ds::DebugSettings& recomp3ds::debug_settings() { return g_dbg; }
+diff --git a/src/renderer/rt64_3ds.h b/src/renderer/rt64_3ds.h
+index 159174c..0d70ceb 100644
+--- a/src/renderer/rt64_3ds.h
++++ b/src/renderer/rt64_3ds.h
+@@ -90,6 +90,8 @@ struct RenderDesc {
+     // frame twice as tall: shown as vi_height, only its top half was on the
+     // screen). Off (the default): vi_width x vi_height; frame_sizes win.
+     bool follow_vi = false;
++    // With follow_vi: the height follows Y_SCALE too (vi_height at 1.0).
++    bool follow_vi_height = false;
+     uint32_t vi_interlaced_height = 0;
+     // The frame's display aspect (width / height, 4:3 = 1.3333): a frame of
+     // any size is shown that wide at the screen's height (a 320x480 frame
+@@ -251,6 +253,14 @@ struct RenderDesc {
+     // (alpha stays 0), so bilinear filtering does not blend a key colour in
+     // along cut-out edges (The New Tetris keys its boards on pink).
+     bool fill_clear_texels = false;
++    // Screen pixels kept black along the picture's left, right and top edge,
++    // where a game leaves a line of its background showing that a TV's
++    // overscan hid (GoldenEye 007: its sky at the sides).
++    int edge_trim = 0;
++    // Textured rectangles of a frame shown smaller than it is drawn
++    // (GoldenEye 007's 440x330 menus) are filtered, so thin strokes of its
++    // letters do not fall between two pixels.
++    bool smooth_small_rects = false;
+     // Without render to texture: draws into a colour image narrower than the
+     // frame that the VI never presents are off screen (Mario Golf's water
+     // textures, Blast Corps' 64-wide shadow and 120-wide trail images).
+diff --git a/src/renderer/rt64_3ds_context.cpp b/src/renderer/rt64_3ds_context.cpp
+index b6e88d3..bb1a7e0 100644
+--- a/src/renderer/rt64_3ds_context.cpp
++++ b/src/renderer/rt64_3ds_context.cpp
+@@ -1756,7 +1756,7 @@ private:
+         // rectangle becomes the eyes' clear value, and is not drawn.
+         u32 clear_value = eye_clear_;
+         // Settings::screen_size 1: black sides, so the fill is drawn, between them.
+-        side_ = geo_size_ == 1 ? std::max(0, (int)lroundf(geo_.screen_x(0.0f))) : 0;
++        side_ = (geo_size_ == 1 ? std::max(0, (int)lroundf(geo_.screen_x(0.0f))) : 0) + rt64_3ds::render_desc().edge_trim;
+         const int fill_skip = (!offscreen_frame && fill_clear_ && side_ == 0) ? leading_fill(sfd, &clear_value) : -1;
+         if (!offscreen_frame) {
+             clear_target(cur_eye_[0], C3D_CLEAR_ALL, clear_value);
+@@ -3179,7 +3179,8 @@ private:
+                 // Looked up once for the frame (prefetch_textures), not per eye.
+                 const rt64_3ds::BoundTex b = index * 2 + t < bound_.size() ? bound_[index * 2 + t] : rt64_3ds::BoundTex{};
+                 if (b.tex != nullptr) {
+-                    GPU_TEXTURE_FILTER_PARAM f = d.tex[t].bilerp ? GPU_LINEAR : GPU_NEAREST;
++                    const bool small = d.kind == rt64_3ds::DrawRecord::TexRect && geo_.scale < 0.99f && rt64_3ds::render_desc().smooth_small_rects;
++                    GPU_TEXTURE_FILTER_PARAM f = d.tex[t].bilerp || small ? GPU_LINEAR : GPU_NEAREST;
+                     GPU_TEXTURE_WRAP_PARAM ws = wrap_mode(d.tex[t].cms, d.tex[t].masks, d.tex[t].width);
+                     GPU_TEXTURE_WRAP_PARAM wt = wrap_mode(d.tex[t].cmt, d.tex[t].maskt, d.tex[t].height);
+                     // A wrapping texture none of whose vertices go past it
+@@ -3393,7 +3394,8 @@ private:
+         // The original game's own full-width scissor is stretched to the wide
+         // screen: the patched projection already fills it.
+         if (d.scissor[0] <= 0 && d.scissor[2] >= geo_.w) { x0 = 0; x1 = 400; }
+-        if (x0 < side_) x0 = side_; if (y0 < 0) y0 = 0; if (x1 > 400 - side_) x1 = 400 - side_; if (y1 > 240) y1 = 240;
++        const int top = rt64_3ds::render_desc().edge_trim;
++        if (x0 < side_) x0 = side_; if (y0 < top) y0 = top; if (x1 > 400 - side_) x1 = 400 - side_; if (y1 > 240) y1 = 240;
+         // Mtx_OrthoTilt maps screen y = 0 to framebuffer x = 240 and the
+         // screen's left edge to framebuffer y = 400: both axes run backwards.
+         // The frame copy holds the eye kFrameRowOffset rows up.
+@@ -4324,7 +4326,13 @@ public:
+         const int visible = (int)(((h_hi - h_lo) * x_scale + 512) >> 10);
+         if (visible < 64 || visible > 800) return;
+         const bool interlaced = desc.vi_interlaced_height != 0 && (vi.VI_STATUS_REG & 0x40) != 0 && stride == (uint32_t)visible * 2;
+-        const int h = interlaced ? (int)desc.vi_interlaced_height : (int)desc.vi_height;
++        int h = interlaced ? (int)desc.vi_interlaced_height : (int)desc.vi_height;
++        // RenderDesc::follow_vi_height: the lines Y_SCALE steps through
++        // (GoldenEye's 440x330 menus between 320x240 play).
++        if (desc.follow_vi_height && !interlaced) {
++            const uint32_t y_scale = vi.VI_Y_SCALE_REG & 0xFFF;
++            if (y_scale >= 0x200) h = (int)((desc.vi_height * y_scale + 0x200) >> 10);
++        }
+         if (visible == read_geo_.w && h == read_geo_.h) return;
+         read_geo_ = rt64_3ds::ScreenGeometry::make(visible, h, shown_aspect(read_size_));
+         interp_.set_screen(read_geo_);
+diff --git a/src/renderer/rt64_3ds_dl.cpp b/src/renderer/rt64_3ds_dl.cpp
+index d8d20bd..a9a8e46 100644
+--- a/src/renderer/rt64_3ds_dl.cpp
++++ b/src/renderer/rt64_3ds_dl.cpp
+@@ -1045,6 +1045,7 @@ struct Interpreter::Impl {
+     bool merge_rect_slices = false;    // RenderDesc::merge_rect_slices
+     uint32_t hud_camera_id = 0;        // RenderDesc::hud_camera_id (0 = none)
+     Gbi gbi = Gbi::F3DEX2;
++    bool fast3d() const { return gbi == Gbi::F3D || gbi == Gbi::F3DGolden; }
+     const uint8_t* op_table = kF3dex2Op.v;     // the main loop's numbering (kF3dexOp for F3DEX)
+     // The vertex buffer (with deferred triangles: as it stood before the
+     // list and after it, the list's own in dfr).
+@@ -2030,11 +2031,26 @@ struct Interpreter::Impl {
+         // With the TLUT on, the RDP looks every 4- and 8-bit texel up in the
+         // palette whatever the tile's format says (Banjo's HUD sprites are
+         // RGBA 4-bit tiles with a palette): read them as CI.
+-        d.fmt = (d.tlut_mode >= 2 && tl.siz <= 1) ? 2 : tl.fmt;
++        // A 16-bit texel is looked up by its high byte (GoldenEye's ground
++        // under the Runway: a CI8 texture through an RGBA16 tile). With the
++        // TLUT off, a CI8 texel is its index as an intensity (the same
++        // game's detail tiles).
++        d.fmt = (d.tlut_mode >= 2 && (tl.siz <= 1 || (tl.siz == 2 && !d.snapshot && !d.frame && d.rtt < 0))) ? 2
++              : (d.tlut_mode < 2 && tl.fmt == 2 && tl.siz == 1) ? 4 : tl.fmt;
+         d.siz = tl.siz;
+         d.width = (uint16_t)w;
+         d.height = (uint16_t)h;
+         d.masks = tl.masks; d.maskt = tl.maskt; d.cms = tl.cms; d.cmt = tl.cmt;
++        // A repeating row wider than the tile's line that runs past the end
++        // of its load would read what else is in TMEM (GoldenEye's detail
++        // tiles, grain at a third of the blend): repeat the part inside it.
++        if (best->block && tl.cms == 0 && tl.masks != 0 && tl.siz <= 1 && tl.line != 0) {
++            const uint32_t left = (best->tmem + best->words - tl.tmem) * 8, last = (uint32_t)(h - 1) * pitch;
++            while (((uint32_t)d.width << tl.siz) / 2 > pitch && last + ((uint32_t)d.width << tl.siz) / 2 > left && d.masks > 3) {
++                d.width >>= 1;
++                d.masks--;
++            }
++        }
+         d.palette = tl.palette;
+         d.nibble = (tl.siz == 0) ? best->nibble : 0;
+         d.block = best->block;
+@@ -2188,6 +2204,80 @@ struct Interpreter::Impl {
+         emit_tri(kLineSlot + 1, kLineSlot + 2, kLineSlot + 3);
+         if (culls) { geometry_mode = saved; state_seq++; }
+     }
++    // An RDP triangle (G_TRI_*, opcodes 0xC8 to 0xCF) the CPU made itself and
++    // sent word by word, in the second words of G_RDPHALF_1 and the commands
++    // after it. Its edges and gradients are turned back into corners: the major
++    // edge H runs from yh to yl, M from yh to ym and L from ym to yl on the
++    // other side, so it is up to two quadrilaterals. Returns the commands
++    // after the first that belong to it.
++    int rdp_triangle(uint32_t at) {
++        uint32_t w[44];
++        const uint32_t kind = r32(at + 4) >> 24;
++        const int words = 8 + ((kind & 4) ? 16 : 0) + ((kind & 2) ? 16 : 0) + ((kind & 1) ? 4 : 0);
++        for (int i = 0; i < words; i++) w[i] = r32(at + 4 + (uint32_t)i * 8);
++        if (skim || (ip != nullptr && ip->recording)) return words - 1;
++        auto quarter = [](uint32_t v) { return (float)((int32_t)(v << 18) >> 18) * 0.25f; };
++        auto fixed = [](uint32_t v) { return (float)(int32_t)v / 65536.0f; };
++        const float yl = quarter(w[0]), ym = quarter(w[1] >> 16), yh = quarter(w[1]);
++        const float xl = fixed(w[2]), dxl = fixed(w[3]), xh = fixed(w[4]), dxh = fixed(w[5]), xm = fixed(w[6]), dxm = fixed(w[7]);
++        const float top = std::floor(yh);       // where xh and xm, and the attributes, are given
++        // An attribute's value, its change along x and along the major edge.
++        struct Attr { float v, dx, de; };
++        auto attr = [&](const uint32_t* b, int i) {
++            const int k = i >> 1;
++            const int shift = (i & 1) ? 0 : 16;
++            auto part = [&](int whole) {
++                return fixed(((b[whole + k] >> shift) & 0xFFFF) << 16 | ((b[whole + 4 + k] >> shift) & 0xFFFF));
++            };
++            return Attr{ part(0), part(2), part(8) };
++        };
++        Attr c[4], tc[3];
++        const uint32_t* next_part = w + 8;
++        if (kind & 4) {
++            for (int i = 0; i < 4; i++) c[i] = attr(next_part, i);
++            next_part += 16;
++        }
++        else for (int i = 0; i < 4; i++) c[i] = Attr{ 255.0f, 0.0f, 0.0f };
++        if (kind & 2) for (int i = 0; i < 3; i++) tc[i] = attr(next_part, i);
++        const bool wide = cur_rtt < 0 && !bottom_span;
++        auto corner = [&](int k, float x, float y) {
++            const float dy = y - top, across = x - (xh + dxh * dy);
++            auto at_corner = [&](const Attr& a) { return a.v + a.de * dy + a.dx * across; };
++            auto byte = [&](const Attr& a) { const float v = at_corner(a); return (uint8_t)(v < 0.0f ? 0.0f : v > 255.0f ? 255.0f : v); };
++            LoadedVertex v{};
++            // W is 1 / w here, 0x7FFF for 1; S and T are already over w.
++            float inv = 1.0f;
++            if (kind & 2) {
++                inv = at_corner(tc[2]) / 32768.0f;
++                if (inv < 1.0f / 32768.0f) inv = 1.0f / 32768.0f;
++                v.u = at_corner(tc[0]) / (inv * 32.0f);
++                v.v = at_corner(tc[1]) / (inv * 32.0f);
++            }
++            v.w = 1.0f / inv;
++            v.x = (wide ? stretch_x(x) : x) * v.w;
++            v.y = y * v.w;
++            v.z = 0.999f * v.w;                 // behind everything, as the sky it is
++            v.r = byte(c[0]); v.g = byte(c[1]); v.b = byte(c[2]); v.a = byte(c[3]);
++            if (defer_active) new_slot(kLineSlot + k) = v;
++            else vtx[kLineSlot + k] = v;
++        };
++        const uint32_t saved = geometry_mode;
++        const bool culls = (saved & (G_CULL_FRONT | G_CULL_BACK)) != 0;
++        if (culls) { geometry_mode &= ~(uint32_t)(G_CULL_FRONT | G_CULL_BACK); state_seq++; }   // the RDP culls nothing
++        auto quad = [&](float y0, float other0, float y1, float other1) {
++            if (!(y1 > y0)) return;
++            corner(0, xh + dxh * (y0 - top), y0);
++            corner(1, other0, y0);
++            corner(2, xh + dxh * (y1 - top), y1);
++            corner(3, other1, y1);
++            emit_tri(kLineSlot + 0, kLineSlot + 1, kLineSlot + 2);
++            emit_tri(kLineSlot + 1, kLineSlot + 3, kLineSlot + 2);
++        };
++        quad(yh, xm + dxm * (yh - top), ym, xm + dxm * (ym - top));
++        quad(ym, xl, yl, xl + dxl * (yl - ym));
++        if (culls) { geometry_mode = saved; state_seq++; }
++        return words - 1;
++    }
+     void emit_tri(int i0, int i1, int i2) {
+ #ifdef DL_BENCH_SKIP_TRI
+         return;
+@@ -3591,7 +3681,11 @@ struct Interpreter::Impl {
+                 }
+                 case G_SETFOGCOLOR: fog[0] = w1 >> 24; fog[1] = w1 >> 16; fog[2] = w1 >> 8; fog[3] = w1; break;
+                 case G_SETBLENDCOLOR: blend[0] = w1 >> 24; blend[1] = w1 >> 16; blend[2] = w1 >> 8; blend[3] = w1; break;
+-                case G_SETPRIMCOLOR: prim_lod_frac = w0 & 0xFF; prim[0] = w1 >> 24; prim[1] = w1 >> 16; prim[2] = w1 >> 8; prim[3] = w1; break;
++                case G_SETPRIMCOLOR:
++                    // The least LOD, which a detail texture's blend starts
++                    // from (plan_tev), in othermode_h's unused top bits.
++                    if (gbi == Gbi::F3DGolden) othermode_h = (othermode_h & 0xE0FFFFFFu) | (((w0 >> 8) & 0x1F) << 24);
++                    prim_lod_frac = w0 & 0xFF; prim[0] = w1 >> 24; prim[1] = w1 >> 16; prim[2] = w1 >> 8; prim[3] = w1; break;
+                 case G_SETENVCOLOR: env[0] = w1 >> 24; env[1] = w1 >> 16; env[2] = w1 >> 8; env[3] = w1; break;
+                 case G_SETCOMBINE: cc_w0 = w0 & 0xFFFFFF; cc_w1 = w1; break;
+                 case G_SETTIMG:
+@@ -3635,7 +3729,7 @@ struct Interpreter::Impl {
+                     goto op_movemem;
+                 }
+                 case kF3dexLow | F3DEX_G_VTX: {
+-                    if (gbi == Gbi::F3D) {
++                    if (fast3d()) {
+                         // Fast3D: n - 1 in bits 20..23, v0 in 16..19.
+                         load_vertices(seg(w1), (int)((w0 >> 20) & 0xF) + 1, (int)((w0 >> 16) & 0xF));
+                         break;
+@@ -3647,13 +3741,22 @@ struct Interpreter::Impl {
+                 case kF3dexLow | F3DEX_G_DL: op = G_DL; goto op_dl;
+                 case F3DEX_G_LOAD_UCODE: break;
+                 case F3DEX_G_BRANCH_Z:
+-                    if (gbi == Gbi::F3D) { stats->unknown++; break; }   // not in Fast3D
++                    if (fast3d()) { stats->unknown++; break; }   // not in Fast3D
+                     op = G_BRANCH_Z; goto op_branch_z;
+                 case F3DEX_G_TRI2: case F3DEX_G_QUAD:
+-                    if (gbi == Gbi::F3D) {
++                    if (fast3d()) {
+                         // Fast3D has no TRI2; 0xB5 is L3D's G_LINE3D (Blast Corps' menus):
+                         // indices x10, the width in the low byte.
+-                        if (op == F3DEX_G_QUAD) emit_line(((w1 >> 16) & 0xFF) / 10, ((w1 >> 8) & 0xFF) / 10, (int)(w1 & 0xFF));
++                        if (op == F3DEX_G_TRI2 && gbi == Gbi::F3DGolden) {
++                            // Four triangles of 4-bit indices: x and y in w1,
++                            // z in w0, the first in the low bits; an unused
++                            // one is 0, 0, 0.
++                            for (int t = 0; t < 4; t++) {
++                                const int a = (int)(w1 >> (t * 8)) & 0xF, b = (int)(w1 >> (t * 8 + 4)) & 0xF, c = (int)(w0 >> (t * 4)) & 0xF;
++                                if ((a | b | c) != 0) emit_tri(a, b, c);
++                            }
++                        }
++                        else if (op == F3DEX_G_QUAD) emit_line(((w1 >> 16) & 0xFF) / 10, ((w1 >> 8) & 0xFF) / 10, (int)(w1 & 0xFF));
+                         else stats->unknown++;
+                         break;
+                     }
+@@ -3670,7 +3773,7 @@ struct Interpreter::Impl {
+                     }
+                     break;
+                 case F3DEX_G_TRI1:
+-                    if (gbi == Gbi::F3D) {   // Fast3D: indices x10
++                    if (fast3d()) {   // Fast3D: indices x10
+                         emit_tri(((w1 >> 16) & 0xFF) / 10, ((w1 >> 8) & 0xFF) / 10, (w1 & 0xFF) / 10);
+                         break;
+                     }
+@@ -3678,9 +3781,12 @@ struct Interpreter::Impl {
+                     emit_tri(((w1 >> 16) & 0xFF) / 2, ((w1 >> 8) & 0xFF) / 2, (w1 & 0xFF) / 2);
+                     break;
+                 case F3DEX_G_MODIFYVTX:
+-                    if (gbi == Gbi::F3D) break;                  // Fast3D's G_RDPHALF_CONT
++                    if (fast3d()) break;                  // Fast3D's G_RDPHALF_CONT
+                     op = G_MODIFYVTX; goto op_modifyvtx;   // same layout
+-                case F3DEX_G_RDPHALF_1: rdphalf1 = w1; break;
++                case F3DEX_G_RDPHALF_1:
++                    rdphalf1 = w1;
++                    if (gbi == Gbi::F3DGolden && (w1 >> 27) == 0x19) next += rdp_triangle(pc) * 8;
++                    break;
+                 case F3DEX_G_RDPHALF_2: rdphalf2 = w1; break;
+                 case F3DEX_G_CLEARGEOMETRYMODE: geometry_mode &= ~f3dex_geometry_bits(w1); break;
+                 case F3DEX_G_SETGEOMETRYMODE: geometry_mode |= f3dex_geometry_bits(w1); break;
+diff --git a/src/renderer/rt64_3ds_record.h b/src/renderer/rt64_3ds_record.h
+index 26deebe..4815e6a 100644
+--- a/src/renderer/rt64_3ds_record.h
++++ b/src/renderer/rt64_3ds_record.h
+@@ -120,6 +120,15 @@ inline bool lod_trilerp(uint32_t w0, uint32_t w1, uint32_t othermode_h) {
+     return a1 != 2 && b1 != 2 && c1 != 2 && c1 != 9 && d1 != 2 && Aa1 != 2 && Ab1 != 2 && Ac1 != 2 && Ad1 != 2;
+ }
+ 
++// LOD_FRACTION where it is not a mipmap blend: with a detail texture (TEXEL0
++// the detail, TEXEL1 the base) the blend goes from the least LOD, set with
++// the primitive colour, to all of the base. The least is what everything
++// near the camera has; the rest is drawn with it too.
++inline uint32_t detail_lod(uint32_t othermode_h) {
++    if ((othermode_h & 0x10000) == 0 || ((othermode_h >> 17) & 3) != 2) return 0;
++    return ((othermode_h >> 24) & 0x1F) << 3;
++}
++
+ // One draw of triangles or a rectangle with a snapshot of the RDP state that
+ // matters for the PICA.
+ struct DrawRecord {
+diff --git a/src/renderer/rt64_3ds_tev.cpp b/src/renderer/rt64_3ds_tev.cpp
+index ff7c748..778abb9 100644
+--- a/src/renderer/rt64_3ds_tev.cpp
++++ b/src/renderer/rt64_3ds_tev.cpp
+@@ -203,7 +203,7 @@ void plan_tev(const DrawRecord& d, TevPlan& plan) {
+     Consts k;
+     k.prim = (uint32_t)d.prim[0] | ((uint32_t)d.prim[1] << 8) | ((uint32_t)d.prim[2] << 16) | ((uint32_t)d.prim[3] << 24);
+     k.env = (uint32_t)d.env[0] | ((uint32_t)d.env[1] << 8) | ((uint32_t)d.env[2] << 16) | ((uint32_t)d.env[3] << 24);
+-    k.lod = 0x00000000u;
++    k.lod = detail_lod(d.othermode_h) * 0x01010101u;
+     uint32_t pl = d.prim_lod_frac;
+     k.primlod = pl | (pl << 8) | (pl << 16) | (pl << 24);
+ 
+diff --git a/src/renderer/rt64_3ds_texdecode.h b/src/renderer/rt64_3ds_texdecode.h
+index 9d55448..feea2e8 100644
+--- a/src/renderer/rt64_3ds_texdecode.h
++++ b/src/renderer/rt64_3ds_texdecode.h
+@@ -44,7 +44,18 @@ void decode_texels(const uint8_t* rdram, const TexDesc& d, const uint16_t* pal,
+         // pre-interleaved data).
+         uint32_t sw = 0;
+         if (d.block && block_row_odd(d, ty) != (y & 1)) sw = swap_bytes;
+-        auto at = [&](uint32_t off) { return row + (off ^ sw); };
++        // A row wider than the tile's line reads on into the next lines
++        // (GoldenEye's detail tiles: 128 texels over eight lines of 16),
++        // each of which the load may have swapped.
++        const bool over = d.block && d.pitch != 0 && (((d.nibble + d.width) << d.siz) + 1) / 2 > d.pitch;
++        auto at = [&](uint32_t off) {
++            if (over && off >= d.pitch) {
++                const uint32_t line = ty + off / d.pitch, words = d.pitch / 8;
++                const uint32_t odd = (((uint32_t)d.load_word + line * words + words / 2) * d.dxt >> 11) & 1;
++                return row + (off ^ (odd != (y & 1) ? swap_bytes : 0));
++            }
++            return row + (off ^ sw);
++        };
+         for (uint32_t xt = 0; xt < d.width; xt++) {
+             uint32_t x = xt + d.nibble;   // 4-bit formats may start mid-byte
+             uint32_t r = 0, g = 0, bl = 0, a = 255;
+@@ -67,6 +78,12 @@ void decode_texels(const uint8_t* rdram, const TexDesc& d, const uint16_t* pal,
+                     if (d.tlut_mode == 3) { have16 = false; r = g = bl = p16 >> 8; a = p16 & 0xFF; }
+                     break;
+                 }
++                case (2 << 2) | 2: {                                                                     // 16-bit texels with the TLUT on
++                    uint8_t idx = tex_rh(rdram, at(x * 2)) >> 8;
++                    p16 = pal ? pal[idx] : 0; have16 = true;
++                    if (d.tlut_mode == 3) { have16 = false; r = g = bl = p16 >> 8; a = p16 & 0xFF; }
++                    break;
++                }
+                 case (3 << 2) | 0: {                                                                     // IA4
+                     uint8_t byte = tex_rb(rdram, at(x / 2));
+                     uint8_t v = (x & 1) ? (byte & 0xF) : (byte >> 4);
+diff --git a/src/renderer/rt64_3ds_types.h b/src/renderer/rt64_3ds_types.h
+index d94db75..ac8bbc6 100644
+--- a/src/renderer/rt64_3ds_types.h
++++ b/src/renderer/rt64_3ds_types.h
+@@ -11,7 +11,9 @@ namespace rt64_3ds {
+ // family (Banjo-Kazooie). The RDP commands are the same in both.
+ // F3D: Fast3D (GBI0, Blast Corps' F3D/L3D 2.0D): F3DEX's numbering but
+ // 16 vertices, TRI1 indices x10, its own G_VTX and G_LINE3D at 0xB5.
+-enum class Gbi : uint8_t { F3DEX2, F3DEX, F3D };
++// F3DGolden: Fast3D as GoldenEye 007 has it, with a four-triangle command and
++// the RDP's own triangles sent through G_RDPHALF_1 (its sky and water).
++enum class Gbi : uint8_t { F3DEX2, F3DEX, F3D, F3DGolden };
+ 
+ // A texture's shape as its tile describes it: texels across and down, the
+ // G_IM_FMT_ format and G_IM_SIZ_ size (RenderDesc::aim_texture_shapes).
+diff --git a/tools/dl_test/dl_test.cpp b/tools/dl_test/dl_test.cpp
+index 3b19d9c..c66a01c 100644
+--- a/tools/dl_test/dl_test.cpp
++++ b/tools/dl_test/dl_test.cpp
+@@ -31,7 +31,7 @@ int main(int argc, char** argv) {
+     rt64_3ds::Interpreter interp(rdram.data());
+     // The game's display-list encoding and frame size, as its RenderDesc has
+     // them: DL_GBI=f3dex (default F3DEX2), DL_SCREEN=292x216 (default 320x240).
+-    if (const char* e = getenv("DL_GBI")) { if (strcmp(e, "f3dex") == 0) interp.set_gbi(rt64_3ds::Gbi::F3DEX); else if (strcmp(e, "f3d") == 0) interp.set_gbi(rt64_3ds::Gbi::F3D); }
++    if (const char* e = getenv("DL_GBI")) { if (strcmp(e, "f3dex") == 0) interp.set_gbi(rt64_3ds::Gbi::F3DEX); else if (strcmp(e, "f3dgolden") == 0) interp.set_gbi(rt64_3ds::Gbi::F3DGolden); else if (strcmp(e, "f3d") == 0) interp.set_gbi(rt64_3ds::Gbi::F3D); }
+     if (getenv("DL_NARROW")) interp.set_narrow_cimg_offscreen(true);
+     rt64_3ds::ScreenGeometry geo = rt64_3ds::ScreenGeometry::make(320, 240);
+     if (const char* e = getenv("DL_SCREEN")) { int w = 0, h = 0; if (sscanf(e, "%dx%d", &w, &h) == 2) geo = rt64_3ds::ScreenGeometry::make(w, h); }
+diff --git a/tools/dl_test/refrender.cpp b/tools/dl_test/refrender.cpp
+index c9a05e4..23eac8a 100644
+--- a/tools/dl_test/refrender.cpp
++++ b/tools/dl_test/refrender.cpp
+@@ -192,7 +192,7 @@ private:
+         }
+         const C4 prim = { d.prim[0], d.prim[1], d.prim[2], d.prim[3] };
+         const C4 env = { d.env[0], d.env[1], d.env[2], d.env[3] };
+-        const int lod = opt_.lod_fraction, plf = d.prim_lod_frac;
++        const int lod = rt64_3ds::detail_lod(d.othermode_h) ? (int)rt64_3ds::detail_lod(d.othermode_h) : opt_.lod_fraction, plf = d.prim_lod_frac;
+         auto rgb = [&](int ch, uint32_t sel, int which) -> int {
+             auto chn = [&](const C4& v) { return ch == 0 ? v.r : (ch == 1 ? v.g : v.b); };
+             switch (which) {
+@@ -330,7 +330,7 @@ private:
+                 if (cyc != 3) {
+                     if (ac == 1 && out.a < (d.blend[3] ? d.blend[3] : 1)) continue;
+                     if (ac == 3 && out.a == 0) continue;
+-                    if ((l & 0x2000) && out.a < 32) continue;
++                    if ((l & 0x1000) && out.a < 32) continue;
+                     if (cyc == 2 && ac && out.a == 0) continue;
+                 }
+                 if (cyc >= 2) {
+diff --git a/tools/naudio_test/naudio_test.cpp b/tools/naudio_test/naudio_test.cpp
+index 8ec4bba..2b9dab2 100644
+--- a/tools/naudio_test/naudio_test.cpp
++++ b/tools/naudio_test/naudio_test.cpp
+@@ -95,6 +95,7 @@ void run_hle(uint8_t* rdram, const OSTask& task) {
+     prepare_dmem(rdram, task);
+     if constexpr (kAspmain) {
+         // HLE_LOW=1: the low-quality path (not bit-exact: compare its audio, not its bytes).
++        if (getenv("HLE_GOLDENEYE")) recomp3ds::aspmain_hle_set_goldeneye(true);
+         recomp3ds::aspmain_hle_set_low_quality(getenv("HLE_LOW") != nullptr);
+         recomp3ds::aspmain_hle_set_no_reverb(getenv("HLE_NOFX") != nullptr);
+         recomp3ds::aspmain_hle_reset_dmem();

@@ -1,0 +1,33 @@
+# N64Recomp config: GoldenEye 007 (USA), from the ROM alone.
+[input]
+entrypoint = 0x70000400
+symbols_file_path = "ge.syms.toml"
+rom_file_path = "../build/flat.z64"
+output_func_path = "../build/RecompiledFuncs"
+functions_per_output_file = 100
+
+[patches]
+# cache, TLB and exception-vector set-up: nothing to do here
+stubs = ["func_700018C0", "func_70017D30", "func_70018414", "func_700184FC", "func_70004F54", "func_70000450", "func_70001780", "func_70001B60", "func_70001BB0"]
+ignored = []
+
+# Test builds can start in a chosen mission; -1 (always, in a release) leaves
+# the game's own start alone.
+[[patches.hook]]
+func = "func_70006060"
+before_vram = 0x700060DC
+text = "{ extern int ge_test_stage; if (ge_test_stage >= 0) MEM_W((int32_t)0x800241A8, 0) = ge_test_stage; }"
+
+# Play controls (platform/common/controls.cpp). The game has just turned the
+# buttons into its list of wishes (walk, turn, fire, ...) and is about to act
+# on them; it only comes this way while the player may move.
+[[patches.hook]]
+func = "func_7F081974"
+before_vram = 0x7F0829C8
+text = "{ extern void ge_play_controls(uint8_t*, recomp_context*); ge_play_controls(rdram, ctx); }"
+
+# The menus' pointer, before the stick moves it.
+[[patches.hook]]
+func = "func_7F009B84"
+before_vram = 0x7F009B88
+text = "{ extern void ge_menu_pointer(uint8_t*); ge_menu_pointer(rdram); }"
