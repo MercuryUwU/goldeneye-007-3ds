@@ -11,6 +11,18 @@ functions_per_output_file = 100
 stubs = ["func_700018C0", "func_70017D30", "func_70018414", "func_700184FC", "func_70004F54", "func_70000450", "func_70001780", "func_70001B60", "func_70001BB0"]
 ignored = []
 
+# The sight, always on screen here: half the size (16 pixels across, not 32)
+# and less see-through (0xB0, not 0x6E), so that it stays easy to see.
+[[patches.instruction]]
+func = "func_7F06A5E4"
+vram = 0x7F06A638
+value = 0x3C014100      # lui $at, 0x4100: 8.0 each way
+
+[[patches.instruction]]
+func = "func_7F06A5E4"
+vram = 0x7F06A698
+value = 0x240D00B0      # addiu $t5, $zero, 0xB0
+
 # Test builds can start in a chosen mission; -1 (always, in a release) leaves
 # the game's own start alone.
 [[patches.hook]]

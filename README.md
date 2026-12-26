@@ -69,8 +69,8 @@ See [source/BUILD.txt](source/BUILD.txt). It needs your own ROM. Code made from 
 
 | File | Size | SHA-256 |
 |---|---|---|
-| `GoldenEye3DS.cia` | 3,448,256 bytes | `bf3a19c1a6d1ade56cb6b89545d39ba6e2b94c8b36007bde1febdfedfcab3225` |
-| `3ds/GoldenEye007/GoldenEye3DS.3dsx` | 5,755,676 bytes | `f20c3521efffda3309706ec2f4d2ced35bc56e1bb2b17d48d96833dc98d0167d` |
+| `GoldenEye3DS.cia` | 3,448,256 bytes | `9c0e69b8ac7e1cbd1ad14bbf0d763ddc3599a170f95137897141997655765423` |
+| `3ds/GoldenEye007/GoldenEye3DS.3dsx` | 5,755,676 bytes | `48c3e4b54d9c32a6483918f449a9e74d056c48375c78dadc8b5ac625aee5a981` |
 
 ## More 3DS ports
 
