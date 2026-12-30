@@ -14,7 +14,7 @@ Donations are very much appreciated, but never required: ☕ [ko-fi.com/mercuryu
 
 ## Download
 
-- [Download 1.0 (.zip)](downloads/GoldenEye-3DS-v1.0.zip), also under [Releases](../../releases): `.cia` for FBI and `.3dsx` for the Homebrew Launcher.
+- [Download 1.0 (.zip)](https://github.com/MercuryUwU/goldeneye-007-3ds/raw/main/downloads/GoldenEye-3DS-v1.0.zip), also under [Releases](../../releases): `.cia` for FBI and `.3dsx` for the Homebrew Launcher.
 
 **No ROM is included.** You need your own copy: GoldenEye 007 (USA), 12 MB, `.z64`, `.v64` or `.n64`; the `.z64` has sha1 `abe01e4aeb033b6c0836819f549c791b26cfde83`.
 
